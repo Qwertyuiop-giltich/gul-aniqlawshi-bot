@@ -3,31 +3,66 @@ import io
 import json
 import logging
 import os
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from collections import deque
+import requests
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from torchvision import models, transforms
-from transformers import CLIPProcessor, CLIPModel
 import telebot
 from telebot import types
 
-# Tarmoq uzilib-ulanganda konsolga qizil xato chiqarmaslik uchun
 telebot.logger.setLevel(logging.CRITICAL)
+telebot.apihelper.CONNECT_TIMEOUT = 15
+telebot.apihelper.READ_TIMEOUT = 25
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9020513245:AAGfSj11PI9eq4Kgx4y28CrfXZQrX7JUSgU")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+MODEL_URL = os.getenv(
+    "MODEL_URL",
+    "https://github.com/Qwertyuiop-giltich/gul-aniqlawshi-bot/releases/download/v1.0/flower_convnext_tiny.pth"
+).strip()
 MODEL_PATH = "flower_convnext_tiny.pth"
 CLASSES_PATH = "class_names.json"
 
-bot = telebot.TeleBot(BOT_TOKEN)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if not BOT_TOKEN:
+    raise ValueError("BOT_TOKEN tabılmadı! Render Environment Variables bólimine BOT_TOKEN qosıń.")
 
-# 1. Oxford Flowers 102 klass nomlarini yuklash
+if not os.path.exists(MODEL_PATH):
+    print("Model faylı GitHub Releasesʼten júklenip atır...")
+    with requests.get(MODEL_URL, stream=True, timeout=180) as r:
+        r.raise_for_status()
+        with open(MODEL_PATH, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                f.write(chunk)
+    print("Model tabıslı júklendi!")
+
+bot = telebot.TeleBot(BOT_TOKEN)
+device = torch.device("cpu")
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Gul aniqlawshi bot 24/7 islep tur!")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_health_server():
+    port = int(os.getenv("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
 with open(CLASSES_PATH, "r", encoding="utf-8") as f:
     oxford_classes = json.load(f)
 
-# 2. Siz o'qitgan ConvNeXt-Tiny (99.27%) modelini yuklash
 checkpoint = torch.load(MODEL_PATH, map_location=device)
 num_oxford = checkpoint.get("num_classes", len(oxford_classes))
 
@@ -40,131 +75,6 @@ flower_model.classifier[-1] = nn.Sequential(
 flower_model.load_state_dict(checkpoint["model_state_dict"])
 flower_model.to(device)
 flower_model.eval()
-
-# 3. Universal OpenAI CLIP modelini yuklash
-print("AI modelleri tayarlanıp atır...")
-CLIP_ID = "openai/clip-vit-base-patch32"
-clip_processor = CLIPProcessor.from_pretrained(CLIP_ID)
-clip_model = CLIPModel.from_pretrained(CLIP_ID).to(device)
-clip_model.eval()
-
-# Oxford 102 ishindegi tiykarǵı gúller ushın anıq vizual sıpatlamalar
-OXFORD_VISUAL_HINTS = {
-    "rose": "classic garden rose with spiral petals",
-    "carnation": "small carnation flower with fringed petals",
-    "camellia": "camellia flower with glossy green leaves",
-    "hibiscus": "tropical five-petal hibiscus flower",
-    "sunflower": "yellow sunflower with dark brown center",
-    "lotus": "aquatic lotus flower",
-    "water lily": "floating pond water lily",
-    "orchid": "exotic phalaenopsis orchid flower",
-    "daffodil": "yellow trumpet daffodil spring flower",
-    "daisy": "white daisy flower with yellow center",
-    "dandelion": "yellow dandelion wildflower",
-    "poppy": "delicate poppy flower with papery petals",
-    "geranium": "garden geranium flower cluster",
-    "petunia": "trumpet-shaped garden petunia",
-    "marigold": "bright orange or yellow marigold flower",
-}
-
-# Oxford 102 bazasında joq dúnyadaǵı hám brauzerdegi eń belgili gúller dizimi
-EXTRA_WORLD_FLOWERS = [
-    ("peony", "pink or red peonies", "lush round peony flower with many layered ruffled petals", "Peony — Piyon (Sallagul)"),
-    ("tulip", "tulips", "smooth cup-shaped spring tulip flower", "Tulip — Lala (Lola)"),
-    ("lilac", "lilacs", "fragrant purple or white lilac flower cluster", "Lilac — Siren (Nastarin)"),
-    ("hydrangea", "hydrangeas", "large round cluster of hydrangea blossoms", "Hydrangea — Gortenziya"),
-    ("chrysanthemum", "chrysanthemums", "autumn multi-petaled chrysanthemum flower", "Chrysanthemum — Xrizantema"),
-    ("lily of the valley", "lilies of the valley", "tiny white bell-shaped lily of the valley", "Lily of the Valley — Marvaridgúl"),
-    ("jasmine", "jasmine flowers", "small white fragrant star-shaped jasmine", "Jasmine — Jasmin (Yasmin)"),
-    ("lavender", "lavender", "purple aromatic lavender flower spikes", "Lavender — Lavanda"),
-    ("cherry blossom", "cherry blossoms", "pink spring cherry blossom sakura tree flowers", "Cherry Blossom — Sakura"),
-    ("violet", "violets", "small purple five-petaled violet flower", "Violet — Binafsha"),
-    ("snowdrop", "snowdrops", "drooping white spring snowdrop flower", "Snowdrop — Boychechak"),
-    ("eustoma", "eustoma lisianthus", "rose-like smooth layered eustoma flower", "Eustoma — Eustoma"),
-    ("alstroemeria", "alstroemeria", "streaked Peruvian lily alstroemeria flower", "Alstroemeria — Alstromeriya"),
-    ("gypsophila", "baby's breath", "tiny airy white gypsophila flowers", "Gypsophila — Gipsofila"),
-    ("freesia", "freesias", "fragrant funnel-shaped freesia flowers", "Freesia — Freziya"),
-    ("ranunculus", "ranunculus", "tightly packed paper-thin ranunculus petals", "Ranunculus — Ranunkulyus"),
-    ("gladiolus", "gladiolus", "tall sword lily gladiolus flower spike", "Gladiolus — Gladiolus"),
-    ("aster", "asters", "star-shaped autumn aster flower", "Aster — Astra"),
-    ("begonia", "begonias", "waxy ornamental garden begonia flower", "Begonia — Begoniya"),
-    ("zinnia", "zinnias", "bright layered garden zinnia flower", "Zinnia — Sinniya"),
-    ("mimosa", "mimosa flowers", "fluffy yellow ball mimosa acacia flowers", "Mimosa — Mimoza"),
-    ("wisteria", "wisteria", "cascading drooping purple wisteria clusters", "Wisteria — Glitsiniya"),
-    ("edelweiss", "edelweiss", "fuzzy white alpine star edelweiss flower", "Edelweiss — Edelveys"),
-    ("gardenia", "gardenias", "creamy white waxy fragrant gardenia flower", "Gardenia — Gardeniya"),
-    ("oleander", "oleanders", "shrub oleander flower with green leaves", "Oleander — Oleandr"),
-    ("bougainvillea", "bougainvillea", "bright papery magenta bougainvillea vine", "Bougainvillea — Bugenvilliya"),
-    ("plumeria", "plumeria", "tropical five-petal pinwheel plumeria flower", "Plumeria — Plumeriya"),
-    ("jacaranda", "jacaranda", "tubular violet-blue jacaranda tree blossoms", "Jacaranda — Jakaranda"),
-    ("bluebell", "bluebells", "nodding blue bell-shaped bluebell flower", "Bluebell — Qońırawgúl"),
-    ("chamomile", "chamomile", "small white daisy-like chamomile herb flower", "Chamomile — Moychechak (Romashka)"),
-    ("cornflower", "cornflowers", "blue fringed cornflower wildflower", "Cornflower — Kókgúl (Vasilyok)"),
-    ("peace lily", "peace lilies", "white spathe indoor peace lily houseplant", "Peace Lily — Tınıshlıq liliyası"),
-    ("anthurium", "anthuriums", "glossy heart-shaped red anthurium flower", "Anthurium — Anturium"),
-    ("poinsettia", "poinsettias", "Christmas red star leaf poinsettia plant", "Poinsettia — Puansettiya"),
-    ("kalanchoe", "kalanchoe", "succulent cluster of tiny kalanchoe flowers", "Kalanchoe — Kalanxoe"),
-    ("delphinium", "delphiniums", "tall blue or purple delphinium flower spike", "Delphinium — Delfinium"),
-    ("lupine", "lupines", "tall colorful lupine flower spire", "Lupine — Lyupin"),
-    ("cosmos", "cosmos flowers", "delicate bowl-shaped cosmos garden flower", "Cosmos — Kosmeya"),
-    ("amaranthus", "amaranthus", "hanging red tassel rope amaranthus flower", "Amaranthus — Amarant"),
-    ("celosia", "cockscomb celosia", "velvety brain-shaped cockscomb celosia", "Celosia — Seloziya"),
-    ("gerbera", "gerberas", "large bright colorful gerbera daisy flower", "Gerbera — Gerbera"),
-    ("hyacinth", "hyacinths", "dense fragrant hyacinth spring flower spike", "Hyacinth — Giatsint"),
-    ("crocus", "crocuses", "small purple or yellow early spring crocus", "Crocus — Krokus (Zafaran)"),
-    ("magnolia", "magnolias", "large white or pink magnolia tree flower", "Magnolia — Magnoliya"),
-    ("calendula", "calendula", "bright orange pot marigold calendula flower", "Calendula — Kalendula (Tirnoqgul)"),
-]
-
-# Barlıq gúllerdi birlestiriw (Oxford 102 + Qosımsha dúnya gúlleri)
-all_flower_labels = list(oxford_classes)
-prompts_single = []
-prompts_bouquet = []
-prompts_desc = []
-existing_en = set()
-
-for label in oxford_classes:
-    en_part = label.split("—")[0].split("-")[0].strip().lower()
-    existing_en.add(en_part)
-    desc = OXFORD_VISUAL_HINTS.get(en_part, f"{en_part} flower")
-    prompts_single.append(f"a photo of a {en_part} flower")
-    prompts_bouquet.append(f"a bouquet of {en_part} flowers")
-    prompts_desc.append(f"a close-up photo of {desc}")
-
-oxford_to_global = list(range(len(oxford_classes)))
-
-for singular, plural, visual_desc, display_name in EXTRA_WORLD_FLOWERS:
-    if singular.lower() not in existing_en:
-        all_flower_labels.append(display_name)
-        prompts_single.append(f"a photo of a {singular} flower")
-        prompts_bouquet.append(f"a bouquet of {plural}")
-        prompts_desc.append(f"a close-up photo of {visual_desc}")
-
-NUM_FLOWERS = len(all_flower_labels)
-
-# 1-basqısh: Gúl / gúldáste yamasa gúl emes ekenin ajıratıwshı tekseriw
-SCENE_FLOWER_PROMPTS = [
-    "a photo of a flower",
-    "a photo of a bouquet of flowers",
-    "a photo of blooming flowers held in hands",
-    "a close-up photo of flower petals and blossoms",
-    "a photo of garden flowers or flowering plant"
-]
-SCENE_NON_FLOWER_PROMPTS = [
-    "a photo of a car, automobile, truck, or motorcycle",
-    "a photo of a smartphone, computer screen, or text screenshot",
-    "a portrait of a person without any flowers",
-    "a photo of an animal, cat, dog, or bird",
-    "a photo of food, dish, or meal",
-    "a photo of a building, street, or room without flowers"
-]
-ALL_SCENE_PROMPTS = SCENE_FLOWER_PROMPTS + SCENE_NON_FLOWER_PROMPTS
-NUM_SCENE_FLOWER = len(SCENE_FLOWER_PROMPTS)
-NUM_SCENE = len(ALL_SCENE_PROMPTS)
-
-# Barlıq text tokenlerdi bir márte tayarlap qoyıw
-ALL_TEXTS = ALL_SCENE_PROMPTS + prompts_single + prompts_bouquet + prompts_desc
-text_inputs = clip_processor(text=ALL_TEXTS, return_tensors="pt", padding=True, truncation=True).to(device)
 
 scan_transform = transforms.Compose([
     transforms.Resize((384, 384)),
@@ -180,10 +90,6 @@ infer_transform = transforms.Compose([
 
 
 def auto_crop_flower(img: Image.Image):
-    """
-    Súwrettegi adam, kiyim (jeń) hám artıqsha fondı alıp taslap,
-    tek gúl / gúldáste bólimin avtomat kesip aladı.
-    """
     w, h = img.size
     scan_tensor = scan_transform(img).unsqueeze(0).to(device)
 
@@ -290,68 +196,22 @@ def analyze_image(image_bytes: bytes, top_k: int = 3):
     auto_crop, zoom_crop = auto_crop_flower(img)
     views = [auto_crop, zoom_crop, img]
 
-    img_inputs = clip_processor(images=views, return_tensors="pt").to(device)
-
     with torch.inference_mode():
-        # 1. Universal CLIP forward (transformers 5.x ushın tolıq sáykes)
-        clip_out = clip_model(
-            input_ids=text_inputs["input_ids"],
-            attention_mask=text_inputs["attention_mask"],
-            pixel_values=img_inputs["pixel_values"]
-        )
-        logits_per_image = clip_out.logits_per_image  # (3, len(ALL_TEXTS))
-
-        # 2. ConvNeXt-Tiny (Oxford 102) nátiyjesi
         cx_batch = torch.stack([infer_transform(v) for v in views]).to(device)
         cx_logits = flower_model(cx_batch)
         cx_probs_all = torch.softmax(cx_logits, dim=1)
         cx_max_confs, _ = torch.max(cx_probs_all, dim=1)
-        best_cx_view = int(torch.argmax(cx_max_confs).item())
-        cx_probs = cx_probs_all[best_cx_view]
-        cx_top_conf = cx_max_confs[best_cx_view].item()
+        best_view = int(torch.argmax(cx_max_confs).item())
+        probs = cx_probs_all[best_view]
+        top_conf = cx_max_confs[best_view].item()
+        entropy = -(probs * torch.log(probs + 1e-12)).sum().item()
 
-    # 1-basqısh: Gúl yamasa begona zat ekenin tekseriw
-    scene_logits = logits_per_image[:, :NUM_SCENE]
-    scene_probs = torch.softmax(scene_logits, dim=-1)
-    flower_scene_scores = scene_probs[:, :NUM_SCENE_FLOWER].sum(dim=-1)
-
-    best_flower_score = torch.max(flower_scene_scores).item()
-    full_flower_score = flower_scene_scores[2].item()
-
-    if best_flower_score < 0.50 and full_flower_score < 0.45:
+    if top_conf < 0.35 and entropy > 3.2:
         return False, [], auto_crop
 
-    # 2-basqısh: Gúl túrin anıqlaw
-    s1 = NUM_SCENE
-    s2 = s1 + NUM_FLOWERS
-    s3 = s2 + NUM_FLOWERS
-    s4 = s3 + NUM_FLOWERS
-
-    sp_1 = 0.45 * logits_per_image[0, s1:s2] + 0.55 * logits_per_image[1, s1:s2]
-    sp_2 = 0.45 * logits_per_image[0, s2:s3] + 0.55 * logits_per_image[1, s2:s3]
-    sp_3 = 0.45 * logits_per_image[0, s3:s4] + 0.55 * logits_per_image[1, s3:s4]
-
-    combined_sp_logits = (sp_1 + sp_2 + sp_3) / 3.0
-    clip_flower_probs = torch.softmax(combined_sp_logits, dim=-1)
-    clip_top1_prob, clip_top1_idx = torch.max(clip_flower_probs, dim=0)
-
-    cx_mapped = torch.zeros(NUM_FLOWERS, device=device)
-    for ox_i, gl_i in enumerate(oxford_to_global):
-        cx_mapped[gl_i] = cx_probs[ox_i]
-
-    # Bazada joq dúnya gúlleri (Piyon, Lala, Siren, Gortenziya hám t.b.) ushın CLIP ústinlik aladı
-    if clip_top1_idx.item() >= num_oxford and clip_top1_prob.item() >= 0.12:
-        final_probs = 0.92 * clip_flower_probs + 0.08 * cx_mapped
-    elif cx_top_conf >= 0.72:
-        final_probs = 0.65 * cx_mapped + 0.35 * clip_flower_probs
-    else:
-        final_probs = 0.40 * cx_mapped + 0.60 * clip_flower_probs
-
-    final_probs = final_probs / (final_probs.sum() + 1e-12)
-    top_probs, top_indices = torch.topk(final_probs, top_k)
-
+    top_probs, top_indices = torch.topk(probs, top_k)
     results = [
-        (all_flower_labels[idx.item()], prob.item() * 100.0)
+        (oxford_classes[idx.item()], prob.item() * 100.0)
         for prob, idx in zip(top_probs, top_indices)
     ]
     return True, results, auto_crop
@@ -366,12 +226,7 @@ def cmd_start(message):
         "<b>gúl yamasa gúl emes ekenin</b> hám qaysı gúl túrine kiretuǵının anıqlayman.\n\n"
         "📸 <b>Iltimas, tekseriw ushın gúl súwretin jiberiń!</b>"
     )
-    bot.send_message(
-        message.chat.id,
-        text,
-        parse_mode="HTML",
-        reply_markup=main_keyboard()
-    )
+    bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=main_keyboard())
 
 
 @bot.message_handler(content_types=["photo", "document"])
@@ -397,12 +252,7 @@ def handle_photo(message):
                 "🔎 Súwrette basqa obyekt anıqlandı.\n"
                 "📸 Iltimas, anıq <b>gúl súwretin</b> jiberiń!"
             )
-            bot.edit_message_text(
-                text,
-                chat_id=message.chat.id,
-                message_id=wait_msg.message_id,
-                parse_mode="HTML"
-            )
+            bot.edit_message_text(text, chat_id=message.chat.id, message_id=wait_msg.message_id, parse_mode="HTML")
             return
 
         best_name, best_conf = preds[0]
@@ -457,5 +307,6 @@ def handle_other_text(message):
 
 
 if __name__ == "__main__":
-    print("✅ Bot tayar! Súwret jiberiwińiz múmkin...")
+    threading.Thread(target=start_health_server, daemon=True).start()
+    print("✅ Bot 24/7 Render serverinde iske tústi!")
     bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
