@@ -1,3 +1,4 @@
+import gc
 import html
 import io
 import json
@@ -15,6 +16,7 @@ from torchvision import models, transforms
 import telebot
 from telebot import types
 
+torch.set_num_threads(1)
 telebot.logger.setLevel(logging.CRITICAL)
 telebot.apihelper.CONNECT_TIMEOUT = 15
 telebot.apihelper.READ_TIMEOUT = 25
@@ -29,18 +31,6 @@ CLASSES_PATH = "class_names.json"
 
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN tabılmadı! Render Environment Variables bólimine BOT_TOKEN qosıń.")
-
-if not os.path.exists(MODEL_PATH):
-    print("Model faylı GitHub Releasesʼten júklenip atır...")
-    with requests.get(MODEL_URL, stream=True, timeout=180) as r:
-        r.raise_for_status()
-        with open(MODEL_PATH, "wb") as f:
-            for chunk in r.iter_content(chunk_size=8192):
-                f.write(chunk)
-    print("Model tabıslı júklendi!")
-
-bot = telebot.TeleBot(BOT_TOKEN)
-device = torch.device("cpu")
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -60,10 +50,24 @@ def start_health_server():
     server.serve_forever()
 
 
+threading.Thread(target=start_health_server, daemon=True).start()
+
+if not os.path.exists(MODEL_PATH):
+    print("Model faylı GitHub Releasesʼten júklenip atır...")
+    with requests.get(MODEL_URL, stream=True, timeout=180) as r:
+        r.raise_for_status()
+        with open(MODEL_PATH, "wb") as f:
+            for chunk in r.iter_content(chunk_size=65536):
+                f.write(chunk)
+    print("Model tabıslı júklendi!")
+
+bot = telebot.TeleBot(BOT_TOKEN)
+device = torch.device("cpu")
+
 with open(CLASSES_PATH, "r", encoding="utf-8") as f:
     oxford_classes = json.load(f)
 
-checkpoint = torch.load(MODEL_PATH, map_location=device)
+checkpoint = torch.load(MODEL_PATH, map_location="cpu", weights_only=True, mmap=True)
 num_oxford = checkpoint.get("num_classes", len(oxford_classes))
 
 flower_model = models.convnext_tiny(weights=None)
@@ -72,7 +76,10 @@ flower_model.classifier[-1] = nn.Sequential(
     nn.Dropout(p=0.3),
     nn.Linear(in_features, num_oxford)
 )
-flower_model.load_state_dict(checkpoint["model_state_dict"])
+flower_model.load_state_dict(checkpoint["model_state_dict"], assign=True)
+del checkpoint
+gc.collect()
+
 flower_model.to(device)
 flower_model.eval()
 
@@ -214,6 +221,7 @@ def analyze_image(image_bytes: bytes, top_k: int = 3):
         (oxford_classes[idx.item()], prob.item() * 100.0)
         for prob, idx in zip(top_probs, top_indices)
     ]
+    gc.collect()
     return True, results, auto_crop
 
 
@@ -307,6 +315,5 @@ def handle_other_text(message):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=start_health_server, daemon=True).start()
     print("✅ Bot 24/7 Render serverinde iske tústi!")
     bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
