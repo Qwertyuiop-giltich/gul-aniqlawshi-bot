@@ -1,38 +1,62 @@
+import base64
 import gc
 import html
 import io
 import json
 import logging
 import os
+import re
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
 from collections import deque
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import requests
+import telebot
+from telebot import types
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageOps
 from torchvision import models, transforms
-import telebot
-from telebot import types
+from openai import OpenAI
 
 torch.set_num_threads(1)
 telebot.logger.setLevel(logging.CRITICAL)
 telebot.apihelper.CONNECT_TIMEOUT = 15
 telebot.apihelper.READ_TIMEOUT = 25
 
+# ================== SAZLAWLAR ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+API_KEY = os.getenv("API_KEY", "").strip()
+RAW_BASE_URL = os.getenv("BASE_URL", "https://api.router.ai/v1").strip().rstrip("/")
+if RAW_BASE_URL and not RAW_BASE_URL.endswith("/v1"):
+    RAW_BASE_URL += "/v1"
+BASE_URL = RAW_BASE_URL
+
 MODEL_URL = os.getenv(
     "MODEL_URL",
-    "https://github.com/Qwertyuiop-giltich/gul-aniqlawshi-bot/releases/download/v1.0/flower_convnext_tiny.pth"
+    "https://github.com/Qwertyuiop-giltich/gul-aniqlawshi-bot/releases/download/v1.0/flower_convnext_tiny.pth",
 ).strip()
 MODEL_PATH = "flower_convnext_tiny.pth"
 CLASSES_PATH = "class_names.json"
+
+LOCAL_CONF_THRESHOLD = 0.88
+WORKING_MODEL = None
+
+FALLBACK_MODELS = [
+    "google/gemini-2.5-flash",
+    "google/gemini-2.5-flash-lite",
+    "google/gemini-2.0-flash-001",
+    "google/gemini-3-flash-preview",
+    "openai/gpt-4o-mini",
+    "gpt-4o-mini",
+]
 
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN tabılmadı! Render Environment Variables bólimine BOT_TOKEN qosıń.")
 
 
+# ================== 24/7 HEALTH SERVER ==================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -52,6 +76,7 @@ def start_health_server():
 
 threading.Thread(target=start_health_server, daemon=True).start()
 
+# ================== MODELDI JÚKLEW ==================
 if not os.path.exists(MODEL_PATH):
     print("Model faylı GitHub Releasesʼten júklenip atır...")
     with requests.get(MODEL_URL, stream=True, timeout=180) as r:
@@ -62,6 +87,7 @@ if not os.path.exists(MODEL_PATH):
     print("Model tabıslı júklendi!")
 
 bot = telebot.TeleBot(BOT_TOKEN)
+ai_client = OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=25.0) if API_KEY else None
 device = torch.device("cpu")
 
 with open(CLASSES_PATH, "r", encoding="utf-8") as f:
@@ -74,7 +100,7 @@ flower_model = models.convnext_tiny(weights=None)
 in_features = flower_model.classifier[-1].in_features
 flower_model.classifier[-1] = nn.Sequential(
     nn.Dropout(p=0.3),
-    nn.Linear(in_features, num_oxford)
+    nn.Linear(in_features, num_oxford),
 )
 flower_model.load_state_dict(checkpoint["model_state_dict"], assign=True)
 del checkpoint
@@ -86,16 +112,17 @@ flower_model.eval()
 scan_transform = transforms.Compose([
     transforms.Resize((384, 384)),
     transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
 ])
 
 infer_transform = transforms.Compose([
     transforms.Resize((224, 224)),
     transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
 ])
 
 
+# ================== SMARTCROP & ZOOMCROP ==================
 def auto_crop_flower(img: Image.Image):
     w, h = img.size
     scan_tensor = scan_transform(img).unsqueeze(0).to(device)
@@ -108,7 +135,7 @@ def auto_crop_flower(img: Image.Image):
         spatial_logits = F.conv2d(
             norm_feat,
             linear_layer.weight[:, :, None, None],
-            linear_layer.bias
+            linear_layer.bias,
         )[0]
 
         class_max_scores, _ = torch.max(spatial_logits, dim=0)
@@ -185,6 +212,100 @@ def auto_crop_flower(img: Image.Image):
     return auto_crop, zoom_crop
 
 
+# ================== GEMINI FLASH UNIVERSAL VISION ==================
+def get_candidate_models():
+    gemini_flash = []
+    other_gemini = []
+    other_vision = []
+    skip_words = (
+        "embedding", "tts", "whisper", "dall-e", "wan", "seedance",
+        "veo", "kling", "flux", "audio", "realtime", "image-generation",
+    )
+
+    if ai_client is not None:
+        try:
+            for m in ai_client.models.list():
+                m_id = m.id
+                low = m_id.lower()
+                if any(s in low for s in skip_words):
+                    continue
+                if "gemini" in low and "flash" in low:
+                    gemini_flash.append(m_id)
+                elif "gemini" in low:
+                    other_gemini.append(m_id)
+                elif any(v in low for v in ("gpt-4o", "gpt-4.1", "qwen-vl", "claude-3", "claude-sonnet")):
+                    other_vision.append(m_id)
+        except Exception as e:
+            print(f"Models list qáteligi: {e}")
+
+    ordered = []
+    if WORKING_MODEL:
+        ordered.append(WORKING_MODEL)
+    for item in gemini_flash + other_gemini + FALLBACK_MODELS + other_vision:
+        if item not in ordered:
+            ordered.append(item)
+    return ordered
+
+
+def identify_flower_with_gemini(pil_img: Image.Image):
+    global WORKING_MODEL
+    if ai_client is None:
+        return None, "API_KEY kiritilmegen"
+
+    img_copy = pil_img.copy()
+    img_copy.thumbnail((1024, 1024))
+    buf = io.BytesIO()
+    img_copy.save(buf, format="JPEG", quality=90)
+    b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    prompt = (
+        "Analyze this image carefully. Check if the image depicts any flower, blossom, bouquet, "
+        "flowering plant, houseplant, succulent, or ornamental plant (whether in nature, a garden, a pot, "
+        "a studio photo, or a bouquet). "
+        "If the image does NOT show a flower or plant at all (for example: a car, person, animal, phone, "
+        "food, building, or random object without flowers), set is_flower to false. "
+        "If it shows a flower or plant, identify its exact species/common name in English AND Uzbek "
+        "(formatted like 'Tulip - Lola', 'Orchid - Orxideya', 'Rose - Atirgul'), plus 2 close alternatives. "
+        "Respond ONLY with raw JSON (no markdown, no explanation): "
+        '{"is_flower": true, "model": "English Name - O\'zbekcha nomi", "confidence": 96.5, '
+        '"alternatives": [{"model": "Alt 1 English - O\'zbekcha", "confidence": 2.1}, '
+        '{"model": "Alt 2 English - O\'zbekcha", "confidence": 1.0}]}'
+    )
+
+    last_err = "Gemini Flash modeli tabılmadı"
+    for model_name in get_candidate_models():
+        try:
+            response = ai_client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                            },
+                        ],
+                    }
+                ],
+                temperature=0.1,
+                max_tokens=800,
+            )
+            raw_text = (response.choices[0].message.content or "").strip()
+            match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+            data = json.loads(match.group(0) if match else raw_text)
+            WORKING_MODEL = model_name
+            print(f"✅ Islegen model: {model_name}")
+            return data, None
+        except Exception as e:
+            last_err = f"{model_name} -> {e}"
+            print(f"❌ [{model_name}] qátelik: {e}")
+
+    return None, last_err
+
+
+# ================== INTERFEYS HÁM ANALIZ ==================
 def main_keyboard():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     btn_send = types.KeyboardButton("📸 Gúl súwretin jiberiw")
@@ -199,7 +320,8 @@ def make_bar(percent: float, length: int = 10) -> str:
 
 
 def analyze_image(image_bytes: bytes, top_k: int = 3):
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img = Image.open(io.BytesIO(image_bytes))
+    img = ImageOps.exif_transpose(img).convert("RGB")
     auto_crop, zoom_crop = auto_crop_flower(img)
     views = [auto_crop, zoom_crop, img]
 
@@ -213,7 +335,34 @@ def analyze_image(image_bytes: bytes, top_k: int = 3):
         top_conf = cx_max_confs[best_view].item()
         entropy = -(probs * torch.log(probs + 1e-12)).sum().item()
 
+    # 1. Dataset ishindegi 102 gúlden biri joqarı isenim menen tabılsa:
+    if top_conf >= LOCAL_CONF_THRESHOLD and entropy < 1.5:
+        top_probs, top_indices = torch.topk(probs, top_k)
+        results = [
+            (oxford_classes[idx.item()], prob.item() * 100.0)
+            for prob, idx in zip(top_probs, top_indices)
+        ]
+        gc.collect()
+        return True, results, auto_crop
+
+    # 2. Datasetta joq gúller yamasa gúl emes súwretler ushın Gemini Flash:
+    gemini_data, _ = identify_flower_with_gemini(img)
+    if gemini_data is not None:
+        if not gemini_data.get("is_flower", True):
+            gc.collect()
+            return False, [], auto_crop
+
+        g_model = str(gemini_data.get("model", "Belgisiz gúl"))
+        g_conf = float(gemini_data.get("confidence", 95.0))
+        results = [(g_model, g_conf)]
+        for alt in gemini_data.get("alternatives", [])[:2]:
+            results.append((str(alt.get("model", "")), float(alt.get("confidence", 0.0))))
+        gc.collect()
+        return True, results, auto_crop
+
+    # 3. Eger API waqtınsha islemese — jergilikli entropiya filtri:
     if top_conf < 0.35 and entropy > 3.2:
+        gc.collect()
         return False, [], auto_crop
 
     top_probs, top_indices = torch.topk(probs, top_k)
@@ -231,7 +380,7 @@ def cmd_start(message):
     text = (
         "Assalawma aleykum! 🌸\n\n"
         "Men jiberilgen súwretten <b>gúl bólimin avtomat kesip alıp</b>, onıń "
-        "<b>gúl yamasa gúl emes ekenin</b> hám qaysı gúl túrine kiretuǵının anıqlayman.\n\n"
+        "<b>gúl yamasa gúl emes ekenin</b> hám dúnya júzindegi qaysı gúl túrine kiretuǵının anıqlayman.\n\n"
         "📸 <b>Iltimas, tekseriw ushın gúl súwretin jiberiń!</b>"
     )
     bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=main_keyboard())
@@ -269,10 +418,10 @@ def handle_photo(message):
             "✅ <b>Bul súwret GÚL!</b> <i>(Avtomat kesip alındı)</i>",
             f"🌺 <b>Gúl túri:</b> <b>{safe_best}</b>",
             f"🎯 <b>Isenim dárejesi:</b> <code>{best_conf:.1f}%</code>  <code>{make_bar(best_conf)}</code>",
-            "\n📊 <b>Eń jaqın 3 túr:</b>"
+            "\n📊 <b>Eń jaqın 3 túr:</b>",
         ]
         medals = ["🥇", "🥈", "🥉"]
-        for i, (name, conf) in enumerate(preds):
+        for i, (name, conf) in enumerate(preds[:3]):
             safe_name = html.escape(name)
             lines.append(f"{medals[i]} <b>{safe_name}</b> — <code>{conf:.1f}%</code>\n<code>{make_bar(conf, 8)}</code>")
 
@@ -292,7 +441,7 @@ def handle_photo(message):
             crop_buffer,
             caption="\n".join(lines),
             parse_mode="HTML",
-            reply_to_message_id=message.message_id
+            reply_to_message_id=message.message_id,
         )
     except Exception as e:
         safe_err = html.escape(str(e))
@@ -300,7 +449,7 @@ def handle_photo(message):
             f"❌ Qátelik júz berdi:\n<code>{safe_err}</code>",
             chat_id=message.chat.id,
             message_id=wait_msg.message_id,
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
 
 
@@ -310,10 +459,10 @@ def handle_other_text(message):
         message.chat.id,
         "📸 Iltimas, <b>gúl súwretin</b> jiberiń yamasa tómendegi <b>📸 Gúl súwretin jiberiw</b> túymesin basıń!",
         parse_mode="HTML",
-        reply_markup=main_keyboard()
+        reply_markup=main_keyboard(),
     )
 
 
 if __name__ == "__main__":
-    print("✅ Bot 24/7 Render serverinde iske tústi!")
+    print("✅ Gúl anıqlawshı bot (ConvNeXt-Tiny + Gemini Flash) 24/7 iske tústi!")
     bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
