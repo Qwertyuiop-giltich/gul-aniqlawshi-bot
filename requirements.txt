@@ -1,7 +1,5 @@
---extra-index-url https://download.pytorch.org/whl/cpu
+pyTelegramBotAPI
 torch
 torchvision
-pillow
-requests
-pyTelegramBotAPI
-openai
+Pillow
+deep-translator
