@@ -76,6 +76,7 @@ def load_classes(path):
 
 class_names_1 = load_classes(CLASSES1_PATH)
 class_names_2 = load_classes(CLASSES2_PATH)
+NOT_FLOWER_IDX = class_names_2.index("000_not_a_flower") if "000_not_a_flower" in class_names_2 else -1
 
 # 1-Modeldi júklew (ConvNeXt-Tiny)
 cp1 = torch.load(MODEL1_PATH, map_location="cpu", weights_only=False, mmap=True)
@@ -111,13 +112,15 @@ img_transform = transforms.Compose([
 ])
 
 
-def predict_with_model(model, classes, pil_img):
+def predict_with_model(model, classes, pil_img, not_flower_idx=-1):
     with torch.inference_mode():
         p1 = torch.softmax(model(img_transform(pil_img).unsqueeze(0)), dim=1)[0]
         p2 = torch.softmax(model(img_transform(ImageOps.mirror(pil_img)).unsqueeze(0)), dim=1)[0]
         probs = (p1 + p2) * 0.5
         top_probs, top_indices = torch.topk(probs, k=3)
-    return [(classes[i.item()], p.item() * 100) for p, i in zip(top_probs, top_indices)]
+        nf_pct = probs[not_flower_idx].item() * 100 if not_flower_idx >= 0 else 0.0
+    top3 = [(classes[i.item()], p.item() * 100) for p, i in zip(top_probs, top_indices)]
+    return top3, nf_pct
 
 
 @bot.message_handler(commands=["start", "help"])
@@ -136,7 +139,7 @@ def process_image_bytes(message, image_bytes):
         image = ImageOps.exif_transpose(image).convert("RGB")
 
         # 1-basqısh: 102 klasslı tiykarǵı model
-        res1 = predict_with_model(model1, class_names_1, image)
+        res1, _ = predict_with_model(model1, class_names_1, image)
         top1_name, top1_pct = res1[0]
 
         if top1_pct >= 85.0:
@@ -147,11 +150,14 @@ def process_image_bytes(message, image_bytes):
             )
         else:
             # 2-basqısh: 1000+ klasslı global 2-model
-            res2 = predict_with_model(model2, class_names_2, image)
+            res2, nf_pct = predict_with_model(model2, class_names_2, image, NOT_FLOWER_IDX)
             g_name, g_pct = res2[0]
 
-            if g_name == "000_not_a_flower":
-                reply_text = "❌ **Bul súwret gúl emes!**\nÓtinish, gúl súwretin jiberiń."
+            if g_name == "000_not_a_flower" or nf_pct >= 12.0 or g_pct < 25.0:
+                reply_text = (
+                    "❌ **Bul súwret gúl emes** (yamasa gúl anıq kórinbegen)!\n"
+                    "Ótinish, gúldiń jaqınnan túsirilgen anıq súwretin jiberiń."
+                )
             else:
                 reply_text = (
                     f"🌍 **Gúl túri:** {g_name}\n"
@@ -193,6 +199,14 @@ def handle_document(message):
         process_image_bytes(message, downloaded)
     else:
         bot.reply_to(message, "Ótinish, tek súwret faylın jiberiń.")
+
+
+@bot.message_handler(content_types=["text"])
+def handle_text(message):
+    bot.reply_to(
+        message,
+        "📸 Súwret jiberiw ushın tómendegi 📎 (skrepka) belgisin basıp, galereyadan gúl súwretin tańlań!",
+    )
 
 
 if __name__ == "__main__":
