@@ -59,11 +59,9 @@ NOT_FLOWER_LIMIT = 8.0   # 000_not_a_flower klassi chegarasi %
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# 1-Model (102 klass ConvNeXt-Tiny)
 MODEL1_PATH = os.path.join(BASE_DIR, "flower_convnext_tiny.pth")
 CLASSES1_PATH = os.path.join(BASE_DIR, "class_names.json")
 
-# 2-Model (1001 klass global gullar MobileNetV3-Small)
 MODEL2_PATH = os.path.join(BASE_DIR, "global_flower_model.pth")
 CLASSES2_PATH = os.path.join(BASE_DIR, "global_class_names.json")
 
@@ -71,8 +69,8 @@ if not os.path.exists(MODEL1_PATH) and MODEL_URL:
     urllib.request.urlretrieve(MODEL_URL, MODEL1_PATH)
 
 bot = telebot.TeleBot(BOT_TOKEN)
+PREDICT_LOCK = threading.Lock()
 
-# 102 ta asosiy gul uchun aniq o'zbekcha lug'at
 UZBEK_FLOWERS = {
     "pink primrose": "Pushti navro‘zgul",
     "hard-leaved pocket orchid": "Qattiq bargli orxideya",
@@ -215,7 +213,6 @@ def format_bilingual_name(raw_name):
         en_base = raw_name.replace("_", " ").strip()
 
     key = en_base.lower()
-
     if key in UZBEK_FLOWERS:
         uz_name = UZBEK_FLOWERS[key]
     elif key in TRANSLATION_CACHE:
@@ -254,32 +251,6 @@ class_names_1 = load_classes(CLASSES1_PATH)
 class_names_2 = load_classes(CLASSES2_PATH)
 NOT_FLOWER_IDX = class_names_2.index("000_not_a_flower") if "000_not_a_flower" in class_names_2 else -1
 
-# 1-Modelni yuklash (ConvNeXt-Tiny)
-cp1 = torch.load(MODEL1_PATH, map_location="cpu", weights_only=False, mmap=True)
-sd1 = cp1["model_state_dict"] if isinstance(cp1, dict) and "model_state_dict" in cp1 else cp1
-model1 = models.convnext_tiny(weights=None)
-if any("classifier.2.1" in k for k in sd1):
-    model1.classifier[2] = nn.Sequential(
-        nn.Dropout(p=0.3),
-        nn.Linear(model1.classifier[2].in_features, len(class_names_1)),
-    )
-else:
-    model1.classifier[2] = nn.Linear(model1.classifier[2].in_features, len(class_names_1))
-model1.load_state_dict(sd1, assign=True)
-model1.eval()
-del cp1, sd1
-gc.collect()
-
-# 2-Modelni yuklash (MobileNetV3-Small)
-cp2 = torch.load(MODEL2_PATH, map_location="cpu", weights_only=False, mmap=True)
-sd2 = cp2["model_state_dict"] if isinstance(cp2, dict) and "model_state_dict" in cp2 else cp2
-model2 = models.mobilenet_v3_small(weights=None)
-model2.classifier[3] = nn.Linear(model2.classifier[3].in_features, len(class_names_2))
-model2.load_state_dict(sd2, assign=True)
-model2.eval()
-del cp2, sd2
-gc.collect()
-
 img_transform = transforms.Compose([
     transforms.Resize((256, 256)),
     transforms.CenterCrop(224),
@@ -288,18 +259,52 @@ img_transform = transforms.Compose([
 ])
 
 
-def predict_with_model(model, classes, pil_img, not_flower_idx=-1):
-    with torch.inference_mode():
-        p1 = torch.softmax(model(img_transform(pil_img).unsqueeze(0)), dim=1)[0]
-        p2 = torch.softmax(model(img_transform(ImageOps.mirror(pil_img)).unsqueeze(0)), dim=1)[0]
-        probs = (p1 + p2) * 0.5
-        top_probs, top_indices = torch.topk(probs, k=2)
-        nf_pct = probs[not_flower_idx].item() * 100 if not_flower_idx >= 0 else 0.0
+def run_model1(t1, t2):
+    cp1 = torch.load(MODEL1_PATH, map_location="cpu", weights_only=False)
+    sd1 = cp1["model_state_dict"] if isinstance(cp1, dict) and "model_state_dict" in cp1 else cp1
+    m1 = models.convnext_tiny(weights=None)
+    if any("classifier.2.1" in k for k in sd1):
+        m1.classifier[2] = nn.Sequential(
+            nn.Dropout(p=0.3),
+            nn.Linear(m1.classifier[2].in_features, len(class_names_1)),
+        )
+    else:
+        m1.classifier[2] = nn.Linear(m1.classifier[2].in_features, len(class_names_1))
+    m1.load_state_dict(sd1)
+    m1.eval()
+    del cp1, sd1
 
-    top1_name = classes[top_indices[0].item()]
-    top1_pct = top_probs[0].item() * 100
-    top2_pct = top_probs[1].item() * 100
-    return top1_name, top1_pct, top2_pct, nf_pct
+    with torch.inference_mode():
+        probs = (torch.softmax(m1(t1), dim=1)[0] + torch.softmax(m1(t2), dim=1)[0]) * 0.5
+        top_prob, top_idx = torch.max(probs, dim=0)
+        name = class_names_1[top_idx.item()]
+        pct = top_prob.item() * 100
+
+    del m1, probs
+    gc.collect()
+    return name, pct
+
+
+def run_model2(t1, t2):
+    cp2 = torch.load(MODEL2_PATH, map_location="cpu", weights_only=False)
+    sd2 = cp2["model_state_dict"] if isinstance(cp2, dict) and "model_state_dict" in cp2 else cp2
+    m2 = models.mobilenet_v3_small(weights=None)
+    m2.classifier[3] = nn.Linear(m2.classifier[3].in_features, len(class_names_2))
+    m2.load_state_dict(sd2)
+    m2.eval()
+    del cp2, sd2
+
+    with torch.inference_mode():
+        probs = (torch.softmax(m2(t1), dim=1)[0] + torch.softmax(m2(t2), dim=1)[0]) * 0.5
+        top_probs, top_indices = torch.topk(probs, k=2)
+        nf_pct = probs[NOT_FLOWER_IDX].item() * 100 if NOT_FLOWER_IDX >= 0 else 0.0
+        name = class_names_2[top_indices[0].item()]
+        pct1 = top_probs[0].item() * 100
+        pct2 = top_probs[1].item() * 100
+
+    del m2, probs
+    gc.collect()
+    return name, pct1, pct2, nf_pct
 
 
 @bot.message_handler(commands=["start", "help"])
@@ -315,40 +320,43 @@ def send_welcome(message):
 def process_image_bytes(message, image_bytes):
     wait_msg = bot.reply_to(message, "Surat tekshirilmoqda...")
     try:
-        image = Image.open(io.BytesIO(image_bytes))
-        image = ImageOps.exif_transpose(image).convert("RGB")
+        with PREDICT_LOCK:
+            image = Image.open(io.BytesIO(image_bytes))
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            t1 = img_transform(image).unsqueeze(0)
+            t2 = img_transform(ImageOps.mirror(image)).unsqueeze(0)
+            image.close()
 
-        m1_name, m1_pct, _, _ = predict_with_model(model1, class_names_1, image)
-        m2_name, m2_pct, m2_second_pct, nf_pct = predict_with_model(
-            model2, class_names_2, image, NOT_FLOWER_IDX
-        )
+            # Avval 2-model (juda yengil, ~10 MB) orqali gul emasligini tekshiramiz
+            m2_name, m2_pct, m2_second_pct, nf_pct = run_model2(t1, t2)
 
-        # 1. Gul emas suratlarni rad etish
-        if m2_name == "000_not_a_flower" or nf_pct >= NOT_FLOWER_LIMIT:
-            reply_text = (
-                "❌ <b>Bu surat gul emas!</b> (Not a flower)\n"
-                "Iltimos, faqat bazada mavjud gulning aniq fotosuratini yuboring."
-            )
-        # 2. 1-modeldagi 102 guldan biri bo'lsa
-        elif m1_pct >= MODEL1_MIN_CONF:
-            bilingual_name = format_bilingual_name(m1_name)
-            reply_text = (
-                f"🌺 <b>Gul turi:</b> {bilingual_name}\n"
-                f"🎯 <b>Ishonch darajasi:</b> {m1_pct:.2f}%"
-            )
-        # 3. 2-modeldagi 1000 guldan biri bo'lsa
-        elif m2_pct >= MODEL2_MIN_CONF and (m2_pct - m2_second_pct) >= MODEL2_MIN_GAP:
-            bilingual_name = format_bilingual_name(m2_name)
-            reply_text = (
-                f"🌺 <b>Gul turi:</b> {bilingual_name}\n"
-                f"🎯 <b>Ishonch darajasi:</b> {m2_pct:.2f}%"
-            )
-        # 4. Ikkala datasetda ham yo'q gul (yoki gul emas) bo'lsa
-        else:
-            reply_text = (
-                "❌ <b>Bu surat gul emas!</b> (Not a flower)\n"
-                "Iltimos, faqat bazada mavjud gulning aniq fotosuratini yuboring."
-            )
+            if m2_name == "000_not_a_flower" or nf_pct >= NOT_FLOWER_LIMIT:
+                reply_text = (
+                    "❌ <b>Bu surat gul emas!</b> (Not a flower)\n"
+                    "Iltimos, faqat bazada mavjud gulning aniq fotosuratini yuboring."
+                )
+            else:
+                m1_name, m1_pct = run_model1(t1, t2)
+                if m1_pct >= MODEL1_MIN_CONF:
+                    bilingual_name = format_bilingual_name(m1_name)
+                    reply_text = (
+                        f"🌺 <b>Gul turi:</b> {bilingual_name}\n"
+                        f"🎯 <b>Ishonch darajasi:</b> {m1_pct:.2f}%"
+                    )
+                elif m2_pct >= MODEL2_MIN_CONF and (m2_pct - m2_second_pct) >= MODEL2_MIN_GAP:
+                    bilingual_name = format_bilingual_name(m2_name)
+                    reply_text = (
+                        f"🌺 <b>Gul turi:</b> {bilingual_name}\n"
+                        f"🎯 <b>Ishonch darajasi:</b> {m2_pct:.2f}%"
+                    )
+                else:
+                    reply_text = (
+                        "❌ <b>Bu surat gul emas!</b> (Not a flower)\n"
+                        "Iltimos, faqat bazada mavjud gulning aniq fotosuratini yuboring."
+                    )
+
+            del t1, t2
+            gc.collect()
 
         bot.edit_message_text(
             chat_id=message.chat.id,
@@ -405,5 +413,5 @@ def handle_text(message):
 
 
 if __name__ == "__main__":
-    print("Eki model de júklendi hám bot iske tústi!")
+    print("Bot xotira tejamkor rejimda ishga tushdi!")
     bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
