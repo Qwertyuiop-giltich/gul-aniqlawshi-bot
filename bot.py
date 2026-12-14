@@ -1,4 +1,5 @@
 import gc
+import html
 import io
 import json
 import os
@@ -11,7 +12,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Gul aniqlawshi bot (2-Modelli) islemekte!")
+        self.wfile.write(b"Gul aniqlawshi bot islemekte!")
 
     def do_HEAD(self):
         self.send_response(200)
@@ -37,6 +38,7 @@ import telebot
 import torch
 import torch.nn as nn
 from PIL import Image, ImageOps
+from telebot import types
 from torchvision import models, transforms
 
 torch.set_num_threads(1)
@@ -53,7 +55,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL1_PATH = os.path.join(BASE_DIR, "flower_convnext_tiny.pth")
 CLASSES1_PATH = os.path.join(BASE_DIR, "class_names.json")
 
-# 2-Model (1000+ global gúller MobileNetV3-Small)
+# 2-Model (1001 klass global gúller MobileNetV3-Small)
 MODEL2_PATH = os.path.join(BASE_DIR, "global_flower_model.pth")
 CLASSES2_PATH = os.path.join(BASE_DIR, "global_class_names.json")
 
@@ -61,6 +63,12 @@ if not os.path.exists(MODEL1_PATH) and MODEL_URL:
     urllib.request.urlretrieve(MODEL_URL, MODEL1_PATH)
 
 bot = telebot.TeleBot(BOT_TOKEN)
+
+
+def get_main_keyboard():
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.add(types.KeyboardButton("📸 Gúl súwretin jiberiw"))
+    return markup
 
 
 def load_classes(path):
@@ -117,18 +125,18 @@ def predict_with_model(model, classes, pil_img, not_flower_idx=-1):
         p1 = torch.softmax(model(img_transform(pil_img).unsqueeze(0)), dim=1)[0]
         p2 = torch.softmax(model(img_transform(ImageOps.mirror(pil_img)).unsqueeze(0)), dim=1)[0]
         probs = (p1 + p2) * 0.5
-        top_probs, top_indices = torch.topk(probs, k=3)
+        top_prob, top_idx = torch.max(probs, dim=0)
         nf_pct = probs[not_flower_idx].item() * 100 if not_flower_idx >= 0 else 0.0
-    top3 = [(classes[i.item()], p.item() * 100) for p, i in zip(top_probs, top_indices)]
-    return top3, nf_pct
+    return classes[top_idx.item()], top_prob.item() * 100, nf_pct
 
 
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
     bot.send_message(
         message.chat.id,
-        "Assalawma áleykum! Maǵan gúl súwretin jiberiń.\n"
-        "Men 2 neyron tarmaq bazası (1 102 gúl túri) arqalı gúldi anıqlap beremen.",
+        "Assalawma áleykum! Maǵan gúl súwretin jiberiń — men onıń túrin anıqlap beremen.\n\n"
+        "Súwret jiberiw ushın tómendegi 📎 (skrepka) belgisin basıp, galereyadan súwret tańlań.",
+        reply_markup=get_main_keyboard(),
     )
 
 
@@ -138,41 +146,32 @@ def process_image_bytes(message, image_bytes):
         image = Image.open(io.BytesIO(image_bytes))
         image = ImageOps.exif_transpose(image).convert("RGB")
 
-        # 1-basqısh: 102 klasslı tiykarǵı model
-        res1, _ = predict_with_model(model1, class_names_1, image)
-        top1_name, top1_pct = res1[0]
+        top1_name, top1_pct, _ = predict_with_model(model1, class_names_1, image)
+        g_name, g_pct, nf_pct = predict_with_model(model2, class_names_2, image, NOT_FLOWER_IDX)
 
-        if top1_pct >= 85.0:
+        if g_name == "000_not_a_flower" or nf_pct >= 10.0 or (top1_pct < 85.0 and g_pct < 20.0):
             reply_text = (
-                f"🌺 **Gúl túri:** {top1_name}\n"
-                f"🎯 **Isenim dárejesi:** {top1_pct:.2f}%\n"
-                f"🧠 **Baza:** Tiykarǵı 102-klass modeli"
+                "❌ <b>Bul súwret gúl emes!</b>\n"
+                "Ótinish, tek gúldiń anıq súwretin jiberiń."
+            )
+        elif top1_pct >= 85.0:
+            clean_name = html.escape(top1_name.replace("_", " "))
+            reply_text = (
+                f"🌺 <b>Gúl túri:</b> {clean_name}\n"
+                f"🎯 <b>Isenim dárejesi:</b> {top1_pct:.2f}%"
             )
         else:
-            # 2-basqısh: 1000+ klasslı global 2-model
-            res2, nf_pct = predict_with_model(model2, class_names_2, image, NOT_FLOWER_IDX)
-            g_name, g_pct = res2[0]
-
-            if g_name == "000_not_a_flower" or nf_pct >= 12.0 or g_pct < 25.0:
-                reply_text = (
-                    "❌ **Bul súwret gúl emes** (yamasa gúl anıq kórinbegen)!\n"
-                    "Ótinish, gúldiń jaqınnan túsirilgen anıq súwretin jiberiń."
-                )
-            else:
-                reply_text = (
-                    f"🌍 **Gúl túri:** {g_name}\n"
-                    f"🎯 **Isenim dárejesi:** {g_pct:.2f}%\n"
-                    f"🧠 **Baza:** Global 1 000+ gúller modeli\n\n"
-                    f"🔎 **Basqa jaqın variantlar:**\n"
-                    f"2. {res2[1][0]} — {res2[1][1]:.1f}%\n"
-                    f"3. {res2[2][0]} — {res2[2][1]:.1f}%"
-                )
+            clean_name = html.escape(g_name.replace("_", " "))
+            reply_text = (
+                f"🌺 <b>Gúl túri:</b> {clean_name}\n"
+                f"🎯 <b>Isenim dárejesi:</b> {g_pct:.2f}%"
+            )
 
         bot.edit_message_text(
             chat_id=message.chat.id,
             message_id=wait_msg.message_id,
             text=reply_text,
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
     except Exception as e:
         bot.edit_message_text(
@@ -198,17 +197,29 @@ def handle_document(message):
         downloaded = bot.download_file(file_info.file_path)
         process_image_bytes(message, downloaded)
     else:
-        bot.reply_to(message, "Ótinish, tek súwret faylın jiberiń.")
+        bot.reply_to(
+            message,
+            "Ótinish, tek súwret faylın jiberiń.",
+            reply_markup=get_main_keyboard(),
+        )
 
 
 @bot.message_handler(content_types=["text"])
 def handle_text(message):
-    bot.reply_to(
-        message,
-        "📸 Súwret jiberiw ushın tómendegi 📎 (skrepka) belgisin basıp, galereyadan gúl súwretin tańlań!",
-    )
+    if message.text == "📸 Gúl súwretin jiberiw":
+        bot.send_message(
+            message.chat.id,
+            "📎 Tómendegi skrepka (📎) belgisin basıp, galereyadan gúl súwretin tańlap jiberiń!",
+            reply_markup=get_main_keyboard(),
+        )
+    else:
+        bot.send_message(
+            message.chat.id,
+            "Maǵan tekst emes, gúl súwretin jiberiń (tómendegi 📎 belgisi arqalı).",
+            reply_markup=get_main_keyboard(),
+        )
 
 
 if __name__ == "__main__":
     print("Eki model de júklendi hám bot iske tústi!")
-    bot.infinity_polling(skip_pending=True)
+    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
