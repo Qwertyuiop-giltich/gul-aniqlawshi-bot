@@ -2,4 +2,3 @@ pyTelegramBotAPI
 torch
 torchvision
 Pillow
-deep-translator
